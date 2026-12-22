@@ -1,0 +1,8 @@
+{
+  "name": "Nexus AI Studio - Gerador de Inteligência Artificial",
+  "description": "Estúdio completo para gerar inteligência artificial: geração de texto, raciocínio avançado, visão computacional, geração de código e engenharia de prompts alimentado pelo Gemini 3.8 Flash.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

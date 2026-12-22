@@ -1,0 +1,117 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #070a0e;
+  --bg-card: #0d131a;
+  --bg-hover: #131d27;
+  --green: #00ff66;
+  --green-dim: #00cc52;
+  --green-glow: rgba(0, 255, 102, 0.25);
+  --magenta: #ff007f;
+  --magenta-glow: rgba(255, 0, 127, 0.25);
+  --amber: #ffaa00;
+  --text: #e0f8e9;
+  --text-dim: #7da58d;
+  --border: #1a2c22;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: 'JetBrains Mono', 'Courier New', Courier, monospace;
+    min-height: 100vh;
+    margin: 0;
+  }
+}
+
+.crt-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9999;
+  background:
+    linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.25) 50%),
+    linear-gradient(90deg, rgba(255, 0, 0, 0.03), rgba(0, 255, 0, 0.01), rgba(0, 0, 255, 0.03));
+  background-size: 100% 3px, 6px 100%;
+}
+
+.crt-glow {
+  text-shadow: 0 0 6px var(--green-glow);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070a0e;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1a2c22;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #00cc52;
+}
+
+.cyber-shell {
+  background: #050a08;
+  box-shadow: 0 0 40px rgba(0, 255, 102, 0.14);
+}
+
+.cyber-bar {
+  background: linear-gradient(180deg, rgba(6, 20, 12, 0.92) 0%, rgba(3, 10, 7, 0.96) 100%);
+  border: 1.5px solid #00ff66;
+  box-shadow: 0 0 14px rgba(0, 255, 102, 0.35), inset 0 0 12px rgba(0, 255, 102, 0.12);
+}
+
+.cyber-tab {
+  background: rgba(5, 14, 10, 0.88);
+  border: 1px solid rgba(0, 255, 102, 0.4);
+  clip-path: polygon(8% 0%, 92% 0%, 100% 25%, 100% 75%, 92% 100%, 8% 100%, 0% 75%, 0% 25%);
+  transition: border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cyber-tab:not(.cyber-tab-active):hover {
+  background: rgba(0, 255, 102, 0.18);
+  border-color: #00ff66;
+}
+
+.cyber-tab-active {
+  background: linear-gradient(180deg, #16ff6e 0%, #00a83e 100%);
+  color: #021207;
+  border-color: #9effbf;
+  box-shadow: 0 0 16px rgba(0, 255, 102, 0.65);
+}
+
+.cyber-circle-btn {
+  background: rgba(5, 14, 10, 0.9);
+  border: 1.5px solid #00ff66;
+  box-shadow: 0 0 12px rgba(0, 255, 102, 0.45), inset 0 0 8px rgba(0, 255, 102, 0.15);
+}
+
+.cyber-circle-btn:hover {
+  background: rgba(0, 255, 102, 0.2);
+}
+
+.chaves-logo-text {
+  color: #ffd819;
+  text-shadow:
+    -2px -2px 0 #1f3305,
+    2px -2px 0 #1f3305,
+    -2px 2px 0 #1f3305,
+    2px 2px 0 #1f3305,
+    0 3px 0 #0d5c1c,
+    0 0 14px rgba(0, 255, 102, 0.55);
+  letter-spacing: 0.04em;
+}
+
