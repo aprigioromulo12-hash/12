@@ -1,12 +1,12 @@
-import { MemoryEntry, NoctMode, NoctProfile } from '../types/noct.ts';
+import type { MemoryEntry, NoctMode, NoctProfile, ThinkingLevel } from '../types/noct.ts';
 
 export const VALID_GEMINI_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-flash-latest',
-  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
+  'gemini-4-hydrogen',
 ] as const;
 
-export const DEFAULT_MODELS_STRING = 'gemini-3.8-flash, gemini-flash-latest, gemini-3.1-flash-lite';
+export const DEFAULT_MODELS_STRING = 'gemini-3.5-flash-lite, gemini-helium, gemini-4-hydrogen';
 
 export const LOCAL_BASE_MODELS = [
   { id: 'qwen2.5:1.5b', label: 'qwen2.5:1.5b (Celular / Termux leve - ~1GB)' },
@@ -69,6 +69,7 @@ export interface ParsedCommandResult {
   systemCommand?: 'ajuda' | 'backup' | 'limpar' | 'termux' | 'local';
   mode: NoctMode;
   prompt: string;
+  webSearch?: boolean;
 }
 
 const COMMAND_TO_MODE: Array<{ prefix: string; mode: NoctMode }> = [
@@ -116,17 +117,23 @@ export function parseNoctInput(
 
   let mode: NoctMode = 'normal';
   let prompt = text;
+  let webSearch = false;
 
-  for (const item of COMMAND_TO_MODE) {
-    if (lower.startsWith(`${item.prefix} `)) {
-      mode = item.mode;
-      prompt = text.slice(item.prefix.length + 1).trim();
-      break;
+  if (lower.startsWith('!web ')) {
+    webSearch = true;
+    prompt = text.slice('!web '.length).trim();
+  } else {
+    for (const item of COMMAND_TO_MODE) {
+      if (lower.startsWith(`${item.prefix} `)) {
+        mode = item.mode;
+        prompt = text.slice(item.prefix.length + 1).trim();
+        break;
+      }
     }
-  }
 
-  if (lower.startsWith('!pergunta ')) {
-    prompt = text.slice('!pergunta '.length).trim();
+    if (lower.startsWith('!pergunta ')) {
+      prompt = text.slice('!pergunta '.length).trim();
+    }
   }
 
   if (learnMode) {
@@ -135,14 +142,15 @@ export function parseNoctInput(
 
   if (
     mode === 'normal' &&
+    !webSearch &&
     !directMode &&
     !text.startsWith('!') &&
     !hasAttachments
   ) {
-    return { kind: 'blocked', mode: 'normal', prompt };
+    return { kind: 'blocked', mode: 'normal', prompt, webSearch };
   }
 
-  return { kind: 'ai_prompt', mode, prompt };
+  return { kind: 'ai_prompt', mode, prompt, webSearch };
 }
 
 export function buildNoctSystemInstruction(
@@ -181,6 +189,22 @@ export function sanitizeModelList(modelsCsv: string): string[] {
     .filter((m) => m.length > 0 && allowed.has(m));
 
   return parsed.length > 0 ? parsed : [...VALID_GEMINI_MODELS];
+}
+
+export function normalizeThinkingLevelForModel(
+  model: string,
+  level: ThinkingLevel | string | undefined
+): ThinkingLevel {
+  const normalized: ThinkingLevel =
+    level === 'minimal' || level === 'low' || level === 'medium' || level === 'high'
+      ? level
+      : 'medium';
+
+  // gemini-4-hydrogen does not support 'minimal'
+  if (model === 'gemini-4-hydrogen' && normalized === 'minimal') {
+    return 'low';
+  }
+  return normalized;
 }
 
 export function formatMemoryExport(
@@ -250,7 +274,7 @@ from datetime import datetime
 from pathlib import Path
 
 MEM_FILE = Path.home() / ".noct_v12_memoria.json"
-DEFAULT_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.1-flash-lite"]
+DEFAULT_MODELS = ["gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen"]
 PERSONA_NAME = "${safePersona}"
 PROFILE = "${profile}"
 

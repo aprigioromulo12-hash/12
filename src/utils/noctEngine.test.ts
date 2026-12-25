@@ -4,6 +4,7 @@ import {
   parseNoctInput,
   buildNoctSystemInstruction,
   sanitizeModelList,
+  normalizeThinkingLevelForModel,
   formatMemoryExport,
   parseImportedMemory,
   generateTermuxPythonScript,
@@ -51,6 +52,11 @@ test('parseNoctInput blocks plain messages when directMode is false and allows w
   const learnOverride = parseNoctInput('me chamo Faixa', false, true, true);
   assert.equal(learnOverride.kind, 'ai_prompt');
   assert.equal(learnOverride.mode, 'aprender');
+
+  const webCmd = parseNoctInput('!web cotacao dolar hoje', false, false, false);
+  assert.equal(webCmd.kind, 'ai_prompt');
+  assert.equal(webCmd.webSearch, true);
+  assert.equal(webCmd.prompt, 'cotacao dolar hoje');
 });
 
 test('buildNoctSystemInstruction embeds 00_40 identity, mode directive, and last 30 memory items', () => {
@@ -70,11 +76,18 @@ test('buildNoctSystemInstruction embeds 00_40 identity, mode directive, and last
 });
 
 test('sanitizeModelList keeps only supported active Gemini models', () => {
-  const models = sanitizeModelList('gemini-2.0-flash, gemini-3.8-flash, gemini-flash-latest');
-  assert.deepEqual(models, ['gemini-3.8-flash', 'gemini-flash-latest']);
+  const models = sanitizeModelList('gemini-2.0-flash, gemini-helium, gemini-4-hydrogen');
+  assert.deepEqual(models, ['gemini-helium', 'gemini-4-hydrogen']);
 
   const fallback = sanitizeModelList('invalid-model');
-  assert.equal(fallback[0], 'gemini-3.8-flash');
+  assert.equal(fallback[0], 'gemini-3.5-flash-lite');
+});
+
+test('normalizeThinkingLevelForModel maps unsupported minimal level safely', () => {
+  assert.equal(normalizeThinkingLevelForModel('gemini-helium', 'minimal'), 'minimal');
+  assert.equal(normalizeThinkingLevelForModel('gemini-4-hydrogen', 'minimal'), 'low');
+  assert.equal(normalizeThinkingLevelForModel('gemini-4-hydrogen', 'high'), 'high');
+  assert.equal(normalizeThinkingLevelForModel('gemini-3.5-flash-lite', undefined), 'medium');
 });
 
 test('formatMemoryExport and parseImportedMemory round-trip correctly', () => {
@@ -97,7 +110,7 @@ test('generateTermuxPythonScript produces runnable Termux CLI character script',
   assert.ok(py.includes('#!/usr/bin/env python3'));
   assert.ok(py.includes('FIDELIDADE 00_40'));
   assert.ok(py.includes('termux-tts-speak'));
-  assert.ok(py.includes('gemini-3.8-flash'));
+  assert.ok(py.includes('gemini-helium'));
 });
 
 test('buildLocalIdentitySpec separates LUNA, NOCT, and fusion identities', () => {

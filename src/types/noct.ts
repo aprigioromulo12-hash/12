@@ -2,6 +2,13 @@ export type NoctProfile = 'faixa' | 'pedagoga';
 
 export type AppTab = 'janela' | 'texto' | 'files' | 'audio';
 
+export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+
+export interface GroundingSource {
+  url: string;
+  title?: string;
+}
+
 export type NoctMode =
   | 'normal'
   | 'pedagogo'
@@ -33,6 +40,8 @@ export interface MemoryEntry {
   mode?: NoctMode;
   model?: string;
   imageUrl?: string;
+  sources?: GroundingSource[];
+  thought?: string;
 }
 
 export interface UIMessage {
@@ -43,6 +52,9 @@ export interface UIMessage {
   imageUrl?: string;
   model?: string;
   fallback?: boolean;
+  sources?: GroundingSource[];
+  thought?: string;
+  isStreaming?: boolean;
 }
 
 export interface NoctConfig {
@@ -54,4 +66,7 @@ export interface NoctConfig {
   autoSpeak: boolean;
   direct: boolean;
   learn: boolean;
+  thinkingLevel: ThinkingLevel;
+  webSearch: boolean;
+  stream: boolean;
 }

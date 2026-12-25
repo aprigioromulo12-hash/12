@@ -24,6 +24,7 @@ import {
   FileJson,
   FileText,
   UserCheck,
+  Globe,
 } from 'lucide-react';
 import { MemoryEntry, NoctAttachment, NoctConfig, NoctProfile } from '../types/noct.ts';
 import { speakNoct } from '../utils/speechAndAudio.ts';
@@ -36,6 +37,7 @@ interface TextoTabProps {
 }
 
 const MODE_CARDS = [
+  { cmd: '!web ', label: '!web', desc: 'Busca ao vivo no Google com fontes', icon: Globe, color: '#00e5ff' },
   { cmd: '!pedagogo ', label: '!pedagogo', desc: 'Ensino claro em passos simples', icon: BookOpen, color: '#00ff66' },
   { cmd: '!bussola ', label: '!bussola', desc: 'Direção calma e objetiva', icon: Compass, color: '#00e5ff' },
   { cmd: '!aprender ', label: '!aprender', desc: 'Fixar fato na memória viva', icon: Sparkles, color: '#ff4da6' },

@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   AppTab,
+  GroundingSource,
   MemoryEntry,
   NoctAttachment,
   NoctConfig,
+  ThinkingLevel,
   UIMessage,
 } from './types/noct.ts';
 import {
@@ -11,6 +13,7 @@ import {
   buildNoctSystemInstruction,
   formatMemoryExport,
   parseNoctInput,
+  sanitizeModelList,
 } from './utils/noctEngine.ts';
 import {
   SpeechRecognitionHandle,
@@ -38,8 +41,13 @@ function loadInitialConfig(): NoctConfig {
     const raw = localStorage.getItem(CFG_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const rawModels = typeof parsed.models === 'string' ? parsed.models.trim() : '';
+      const validModels = rawModels ? sanitizeModelList(rawModels).join(', ') : DEFAULT_MODELS_STRING;
+      const lvl = parsed.thinkingLevel;
+      const thinkingLevel: ThinkingLevel =
+        lvl === 'minimal' || lvl === 'low' || lvl === 'medium' || lvl === 'high' ? lvl : 'medium';
       return {
-        models: typeof parsed.models === 'string' && parsed.models.trim() ? parsed.models : DEFAULT_MODELS_STRING,
+        models: validModels,
         profile: parsed.profile === 'pedagoga' ? 'pedagoga' : 'faixa',
         personaName: typeof parsed.personaName === 'string' && parsed.personaName.trim() ? parsed.personaName : 'Faixa',
         fast3s: parsed.fast3s !== false,
@@ -47,6 +55,9 @@ function loadInitialConfig(): NoctConfig {
         autoSpeak: Boolean(parsed.autoSpeak),
         direct: parsed.direct !== undefined ? Boolean(parsed.direct) : true,
         learn: Boolean(parsed.learn),
+        thinkingLevel,
+        webSearch: Boolean(parsed.webSearch),
+        stream: parsed.stream !== false,
       };
     }
   } catch {
@@ -61,6 +72,9 @@ function loadInitialConfig(): NoctConfig {
     autoSpeak: false,
     direct: true,
     learn: false,
+    thinkingLevel: 'medium',
+    webSearch: false,
+    stream: true,
   };
 }
 
@@ -97,10 +111,11 @@ export default function App() {
       data: m.data,
       model: m.model,
       imageUrl: m.imageUrl,
+      sources: m.sources,
+      thought: m.thought,
     }))
   );
 
-  const [activeTab, setActiveTab] = useState<AppTab>('janela');
   const [activeTab, setActiveTab] = useState<AppTab>('janela');
   const [input, setInput] = useState('');
   const [attachments, setAttachments] = useState<NoctAttachment[]>([]);
@@ -147,7 +162,14 @@ export default function App() {
   const appendMessage = (
     role: 'faixa' | 'luna' | 'sistema',
     text: string,
-    extra?: { imageUrl?: string; model?: string; fallback?: boolean }
+    extra?: {
+      imageUrl?: string;
+      model?: string;
+      fallback?: boolean;
+      sources?: GroundingSource[];
+      thought?: string;
+      isStreaming?: boolean;
+    }
   ) => {
     const id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const data = nowTimeStr();
@@ -159,10 +181,13 @@ export default function App() {
       imageUrl: extra?.imageUrl,
       model: extra?.model,
       fallback: extra?.fallback,
+      sources: extra?.sources,
+      thought: extra?.thought,
+      isStreaming: extra?.isStreaming,
     };
     setMessages((prev) => [...prev, uiMsg]);
 
-    if (role === 'faixa' || role === 'luna') {
+    if ((role === 'faixa' || role === 'luna') && !extra?.isStreaming) {
       setMemory((prev) =>
         [
           ...prev,
@@ -173,10 +198,13 @@ export default function App() {
             data,
             model: extra?.model,
             imageUrl: extra?.imageUrl,
+            sources: extra?.sources,
+            thought: extra?.thought,
           },
         ].slice(-500)
       );
     }
+    return id;
   };
 
   const handleAddFiles = (files: FileList) => {
@@ -288,7 +316,7 @@ export default function App() {
       if (parsed.systemCommand === 'ajuda') {
         appendMessage(
           'sistema',
-          `Comandos disponíveis:\n• !pergunta <msg>\n• !pedagogo <tema>\n• !bussola <dúvida>\n• !aprender <fato>\n• !estrategia <tema>\n• !psicologia <tema>\n• !codigo <pedido>\n• !matematica <conta>\n• !blindagem <risco>\n• !imagem <prompt>\n• !local (código-fonte + identidade LUNA/NOCT offline)\n• !termux (instalar personagem no Termux)\n• !backup\n• !limpar\n• !ajuda`
+          `Comandos disponíveis:\n• !web <pergunta> (busca ao vivo com fontes)\n• !pergunta <msg>\n• !pedagogo <tema>\n• !bussola <dúvida>\n• !aprender <fato>\n• !estrategia <tema>\n• !psicologia <tema>\n• !codigo <pedido>\n• !matematica <conta>\n• !blindagem <risco>\n• !imagem <prompt>\n• !local (código-fonte + identidade LUNA/NOCT offline)\n• !termux (instalar personagem no Termux)\n• !backup\n• !limpar\n• !ajuda`
         );
       } else if (parsed.systemCommand === 'backup') {
         exportMemoryBackup('full');
@@ -350,16 +378,190 @@ export default function App() {
       return;
     }
 
-    // AI prompt execution via server-side hedged Gemini engine
-    setIsThinking(true);
-    try {
-      const systemInstruction = buildNoctSystemInstruction(
-        config.profile,
-        config.personaName,
-        parsed.mode,
-        memory
-      );
+    // AI prompt execution via upgraded Interactions API (streaming or Modo 3s hedge)
+    const shouldWebSearch = Boolean(config.webSearch || parsed.webSearch);
+    const systemInstruction = buildNoctSystemInstruction(
+      config.profile,
+      config.personaName,
+      parsed.mode,
+      memory
+    );
 
+    setIsThinking(true);
+
+    if (config.stream) {
+      let botMsgId: string | null = null;
+      let streamedText = '';
+      let streamedThought = '';
+      let streamedSources: GroundingSource[] = [];
+      let usedModel = '';
+      let usedFallback = false;
+
+      const ensureBotBubble = () => {
+        if (!botMsgId) {
+          botMsgId = appendMessage('luna', '', {
+            model: usedModel || undefined,
+            fallback: usedFallback,
+            isStreaming: true,
+          });
+          setIsThinking(false);
+        }
+        return botMsgId;
+      };
+
+      try {
+        const res = await fetch('/api/noct/chat-stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: parsed.prompt,
+            systemInstruction,
+            models: config.models,
+            attachments: currentAtts,
+            thinkingLevel: config.thinkingLevel,
+            webSearch: shouldWebSearch,
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          const errJson = await res.json().catch(() => ({}));
+          throw new Error((errJson as { error?: string }).error || `Erro HTTP ${res.status}`);
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const blocks = buffer.split('\n\n');
+          buffer = blocks.pop() ?? '';
+
+          for (const block of blocks) {
+            const lines = block.split('\n');
+            let eventType = 'message';
+            let dataLine = '';
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                eventType = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLine += line.slice(5).trim();
+              }
+            }
+            if (!dataLine) continue;
+
+            const payload = JSON.parse(dataLine);
+
+            if (eventType === 'meta') {
+              usedModel = payload.model || '';
+              usedFallback = Boolean(payload.fallback);
+              if (botMsgId) {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === botMsgId ? { ...m, model: usedModel, fallback: usedFallback } : m
+                  )
+                );
+              }
+            } else if (eventType === 'delta' && typeof payload.text === 'string') {
+              streamedText += payload.text;
+              const id = ensureBotBubble();
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === id
+                    ? { ...m, text: streamedText, model: usedModel || m.model, fallback: usedFallback }
+                    : m
+                )
+              );
+            } else if (eventType === 'thought' && typeof payload.text === 'string') {
+              streamedThought += payload.text;
+              const id = ensureBotBubble();
+              setMessages((prev) =>
+                prev.map((m) => (m.id === id ? { ...m, thought: streamedThought } : m))
+              );
+            } else if (eventType === 'sources' && Array.isArray(payload.sources)) {
+              streamedSources = payload.sources;
+              if (botMsgId) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === botMsgId ? { ...m, sources: streamedSources } : m))
+                );
+              }
+            } else if (eventType === 'done') {
+              const finalText = (payload.answer || streamedText).trim();
+              const finalModel = payload.model || usedModel;
+              const finalFallback = Boolean(payload.fallback ?? usedFallback);
+              const finalSources: GroundingSource[] = Array.isArray(payload.sources)
+                ? payload.sources
+                : streamedSources;
+              const finalThought =
+                typeof payload.thought === 'string' && payload.thought
+                  ? payload.thought
+                  : streamedThought;
+
+              const id = ensureBotBubble();
+              const dataTime = nowTimeStr();
+
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === id
+                    ? {
+                        ...m,
+                        text: finalText,
+                        model: finalModel,
+                        fallback: finalFallback,
+                        sources: finalSources,
+                        thought: finalThought || undefined,
+                        isStreaming: false,
+                      }
+                    : m
+                )
+              );
+
+              setMemory((prev) =>
+                [
+                  ...prev,
+                  {
+                    id,
+                    role: 'luna' as const,
+                    text: finalText,
+                    data: dataTime,
+                    model: finalModel,
+                    sources: finalSources.length > 0 ? finalSources : undefined,
+                    thought: finalThought || undefined,
+                  },
+                ].slice(-500)
+              );
+
+              if (config.autoSpeak) {
+                speakNoct(finalText);
+              }
+            } else if (eventType === 'error') {
+              throw new Error(payload.error || 'Erro durante o streaming');
+            }
+          }
+        }
+      } catch (err) {
+        if (botMsgId) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === botMsgId ? { ...m, isStreaming: false } : m))
+          );
+        }
+        appendMessage(
+          'sistema',
+          `Falha ao consultar o cérebro NOCT: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      } finally {
+        setIsThinking(false);
+      }
+      return;
+    }
+
+    // Non-streaming fallback (Modo 3s hedged)
+    try {
       const res = await fetch('/api/noct/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -369,6 +571,8 @@ export default function App() {
           models: config.models,
           fast3s: config.fast3s,
           attachments: currentAtts,
+          thinkingLevel: config.thinkingLevel,
+          webSearch: shouldWebSearch,
         }),
       });
 
@@ -380,6 +584,8 @@ export default function App() {
       appendMessage('luna', data.answer, {
         model: data.model,
         fallback: data.fallback,
+        sources: Array.isArray(data.sources) ? data.sources : undefined,
+        thought: typeof data.thought === 'string' && data.thought ? data.thought : undefined,
       });
 
       if (config.autoSpeak) {
@@ -418,6 +624,7 @@ export default function App() {
           memoryCount={memory.length}
           learnMode={config.learn}
           directMode={config.direct}
+          webSearch={config.webSearch}
           profile={config.profile}
           crtEnabled={config.crt}
           onToggleLearn={() =>
@@ -425,6 +632,9 @@ export default function App() {
           }
           onToggleDirect={() =>
             setConfig((prev) => ({ ...prev, direct: !prev.direct }))
+          }
+          onToggleWebSearch={() =>
+            setConfig((prev) => ({ ...prev, webSearch: !prev.webSearch }))
           }
           onOpenMemory={() => setIsMemoryOpen(true)}
           onOpenTermux={() => setIsTermuxOpen(true)}

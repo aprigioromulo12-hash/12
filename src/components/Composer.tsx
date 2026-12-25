@@ -15,11 +15,11 @@ interface ComposerProps {
 const QUICK_EMOJIS = ['😊', '🔥', '👍', '🙏', '🤖', '⚡'];
 const QUICK_COMMANDS = [
   { label: '!ajuda', value: '!ajuda' },
+  { label: '!web', value: '!web ' },
   { label: '!bussola', value: '!bussola ' },
   { label: '!pedagogo', value: '!pedagogo ' },
   { label: '!codigo', value: '!codigo ' },
   { label: '!local', value: '!local' },
-  { label: '!termux', value: '!termux' },
 ];
 
 export const Composer: React.FC<ComposerProps> = ({

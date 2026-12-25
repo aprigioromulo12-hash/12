@@ -11,6 +11,7 @@ import {
   Terminal,
   Cpu,
   Settings,
+  Globe,
 } from 'lucide-react';
 import { AppTab, NoctProfile } from '../types/noct.ts';
 
@@ -24,10 +25,12 @@ interface NoctHeaderProps {
   memoryCount: number;
   learnMode: boolean;
   directMode: boolean;
+  webSearch: boolean;
   profile: NoctProfile;
   crtEnabled: boolean;
   onToggleLearn: () => void;
   onToggleDirect: () => void;
+  onToggleWebSearch: () => void;
   onOpenMemory: () => void;
   onOpenTermux: () => void;
   onOpenLocal: () => void;
@@ -40,9 +43,11 @@ export const NoctHeader: React.FC<NoctHeaderProps> = ({
   memoryCount,
   learnMode,
   directMode,
+  webSearch,
   profile,
   onToggleLearn,
   onToggleDirect,
+  onToggleWebSearch,
   onOpenMemory,
   onOpenTermux,
   onOpenLocal,
@@ -183,6 +188,26 @@ export const NoctHeader: React.FC<NoctHeaderProps> = ({
                     DIRETO
                   </span>
                   <span className="text-[10px]">{directMode ? 'ON' : 'OFF'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onToggleWebSearch();
+                    setMenuOpen(false);
+                  }}
+                  className={`w-full px-2.5 py-2 text-[11px] font-bold rounded-[4px] flex items-center justify-between cursor-pointer ${
+                    webSearch
+                      ? 'bg-[#00d4ff] text-[#021218]'
+                      : 'text-[#e0f8e9] hover:bg-[#13261b]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5" />
+                    BUSCA WEB
+                  </span>
+                  <span className="text-[10px]">{webSearch ? 'ON' : 'OFF'}</span>
                 </button>
 
                 <div className="h-[1px] bg-[#1a3324] my-0.5" />

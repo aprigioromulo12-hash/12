@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { Volume2, Terminal, Cpu, Trash2 } from 'lucide-react';
+import { Volume2, Terminal, Cpu, Trash2, Globe, ExternalLink, Brain } from 'lucide-react';
 import { UIMessage } from '../types/noct.ts';
 import { speakNoct } from '../utils/speechAndAudio.ts';
 import { CHAVES_AVATAR_URL } from './NoctHeader.tsx';
@@ -16,10 +16,10 @@ interface MessageListProps {
 
 const QUICK_CMDS = [
   { label: '!ajuda', desc: 'Ver comandos' },
+  { label: '!web ', desc: 'Busca ao vivo', prefill: true },
   { label: '!bussola ', desc: 'Direção clara', prefill: true },
   { label: '!pedagogo ', desc: 'Ensino em passos', prefill: true },
   { label: '!codigo ', desc: 'Código pronto', prefill: true },
-  { label: '!termux', desc: 'Rodar no Termux' },
   { label: '!local', desc: 'IA Local Offline' },
 ];
 
@@ -183,11 +183,56 @@ export const MessageList: React.FC<MessageListProps> = ({
                   />
                 )}
 
-                <div>{msg.text}</div>
+                {msg.thought && (
+                  <details className="mb-2 rounded-[6px] border border-[#00ff66]/25 bg-black/35 px-2.5 py-1.5 text-[11px] text-[#9de6b5]">
+                    <summary className="cursor-pointer select-none font-semibold flex items-center gap-1.5 text-[#00ff66]">
+                      <Brain className="w-3 h-3" />
+                      <span>Raciocínio do NOCT</span>
+                    </summary>
+                    <div className="mt-1.5 text-[#b9e6c9] whitespace-pre-wrap leading-snug">
+                      {msg.thought}
+                    </div>
+                  </details>
+                )}
+
+                <div>
+                  {msg.text}
+                  {msg.isStreaming && (
+                    <span
+                      className="inline-block w-2 h-3.5 ml-1 bg-[#00ff66] align-middle animate-pulse"
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
+
+                {msg.sources && msg.sources.length > 0 && (
+                  <div className="mt-2 pt-1.5 border-t border-dashed border-[#00e5ff]/30">
+                    <div className="flex items-center gap-1 text-[10px] font-bold text-[#00e5ff] mb-1">
+                      <Globe className="w-3 h-3" />
+                      <span>Fontes da Web</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {msg.sources.map((src, i) => (
+                        <a
+                          key={`${src.url}-${i}`}
+                          href={src.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] bg-[#041d26] hover:bg-[#083342] text-[#8ef0ff] border border-[#00e5ff]/45 rounded-[4px] max-w-[220px] truncate transition"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">
+                            {src.title || src.url.replace(/^https?:\/\//, '')}
+                          </span>
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {msg.model && (
                   <div className="text-[9px] text-[#8bc29f] mt-1.5">
-                    [{msg.model}] {msg.fallback ? '(3s paralelo LUNA)' : ''}
+                    [{msg.model}] {msg.fallback ? '(fallback LUNA)' : ''}
                   </div>
                 )}
 

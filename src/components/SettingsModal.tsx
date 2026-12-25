@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { X, Settings, Cpu } from 'lucide-react';
-import { NoctConfig, NoctProfile } from '../types/noct.ts';
+import { NoctConfig, NoctProfile, ThinkingLevel } from '../types/noct.ts';
 import { DEFAULT_MODELS_STRING } from '../utils/noctEngine.ts';
 
 interface SettingsModalProps {
@@ -24,6 +24,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [fast3s, setFast3s] = useState(config.fast3s);
   const [crt, setCrt] = useState(config.crt);
   const [autoSpeak, setAutoSpeak] = useState(config.autoSpeak);
+  const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>(config.thinkingLevel);
+  const [webSearch, setWebSearch] = useState(config.webSearch);
+  const [stream, setStream] = useState(config.stream);
 
   useEffect(() => {
     if (isOpen) {
@@ -33,6 +36,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setFast3s(config.fast3s);
       setCrt(config.crt);
       setAutoSpeak(config.autoSpeak);
+      setThinkingLevel(config.thinkingLevel);
+      setWebSearch(config.webSearch);
+      setStream(config.stream);
     }
   }, [isOpen, config]);
 
@@ -48,6 +54,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       fast3s,
       crt,
       autoSpeak,
+      thinkingLevel,
+      webSearch,
+      stream,
     });
     onClose();
   };
@@ -104,6 +113,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => setModels(e.target.value)}
               className="bg-[#070a0e] border border-[#1a2c22] focus:border-[#00ff66] focus:outline-none text-[#e0f8e9] p-2 text-[12px] rounded-[3px]"
             />
+            <span className="text-[10px] text-[#7da58d]">
+              Padrão LLM 4.0: gemini-3.5-flash-lite, gemini-helium, gemini-4-hydrogen
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="cfg-thinking" className="text-[#7da58d]">
+              NÍVEL DE RACIOCÍNIO (THINKING)
+            </label>
+            <select
+              id="cfg-thinking"
+              value={thinkingLevel}
+              onChange={(e) => setThinkingLevel(e.target.value as ThinkingLevel)}
+              className="bg-[#070a0e] border border-[#1a2c22] focus:border-[#00ff66] focus:outline-none text-[#e0f8e9] p-2 text-[12px] rounded-[3px]"
+            >
+              <option value="minimal">Mínimo (mais rápido)</option>
+              <option value="low">Baixo (leve e ágil)</option>
+              <option value="medium">Médio (equilibrado — recomendado)</option>
+              <option value="high">Alto (raciocínio profundo)</option>
+            </select>
           </div>
 
           <div className="flex flex-col gap-1">
@@ -135,6 +164,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           <label className="flex items-center gap-2 mt-1 cursor-pointer text-[#e0f8e9]">
+            <input
+              type="checkbox"
+              checked={stream}
+              onChange={(e) => setStream(e.target.checked)}
+              className="accent-[#00ff66]"
+            />
+            <span>Streaming em tempo real (resposta ao vivo)</span>
+          </label>
+
+          <label className="flex items-center gap-2 cursor-pointer text-[#e0f8e9]">
+            <input
+              type="checkbox"
+              checked={webSearch}
+              onChange={(e) => setWebSearch(e.target.checked)}
+              className="accent-[#00e5ff]"
+            />
+            <span>Busca na Web sempre ativa (Google Search + fontes)</span>
+          </label>
+
+          <label className="flex items-center gap-2 cursor-pointer text-[#e0f8e9]">
             <input
               type="checkbox"
               checked={fast3s}
