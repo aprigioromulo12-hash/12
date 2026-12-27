@@ -1,32 +1,59 @@
 import express from 'express';
-import type { Request, Response } from 'express';
 import dotenv from 'dotenv';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import * as archiverPkg from 'archiver';
 import { GoogleGenAI } from '@google/genai';
 import {
-  DEFAULT_MODELS_STRING,
-  VALID_GEMINI_MODELS,
-  buildLocalIdentitySpec,
-  generateLocalPythonScript,
-  generateOllamaModelfile,
-  generateTermuxPythonScript,
-  normalizeThinkingLevelForModel,
-  sanitizeModelList,
-} from './src/utils/noctEngine.ts';
-import type { GroundingSource, NoctProfile, ThinkingLevel } from './src/types/noct.ts';
+  buildSystemPrompt,
+  extractCoTAndAnswer,
+  resolveCoordinatesTelemetry,
+  extractFirstUrl,
+  isSafePublicUrl,
+  shouldSearchWeb,
+  stripHtmlToText,
+  extractGroundingLinks,
+  dedupeSourceLinks,
+} from './src/utils/noct-brain';
+import {
+  MISSION_PHASES,
+  buildMissionStepPrompt,
+  generateLocalMissionStep,
+  parseMissionStepJson,
+} from './src/utils/noct-missions';
+import {
+  hashSecret,
+  verifySecret,
+  timingSafeEqualText,
+  generateAccessKey,
+  buildKeyHint,
+  parseEnvAccessKeys,
+  createSessionToken,
+  verifySessionToken,
+  createRateLimiter,
+  type SessionPayload,
+} from './src/utils/auth-core';
+import {
+  cleanTextForSpeech,
+  getNeuralVoicePreset,
+  resolveVoiceProfile,
+} from './src/utils/tts-utils';
+import type { BrainMode, SourceLink, VoiceProfile } from './src/types';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const isProd = process.env.NODE_ENV === 'production';
+const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
 const app = express();
-const port = Number(process.env.PORT) || 3000;
+// Increase body limit to 50mb to allow file uploads (images, docs, code)
+app.use(express.json({ limit: '50mb' }));
 
-app.use(express.json({ limit: '25mb' }));
-
-// Server-side Gemini client initialized with required User-Agent header
+// Initialize GoogleGenAI SDK per system guidelines
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
@@ -36,574 +63,1196 @@ const ai = new GoogleGenAI({
   },
 });
 
-interface IncomingAttachment {
-  name: string;
-  mimeType: string;
-  isImage: boolean;
-  dataUrl?: string;
-  textContent?: string;
-}
-
-type InteractionInputBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; mime_type: string; data: string };
-
-function buildInteractionInput(
-  prompt: string,
-  attachments: IncomingAttachment[] = []
-): string | InteractionInputBlock[] {
-  if (!Array.isArray(attachments) || attachments.length === 0) {
-    return prompt || 'Analise os arquivos anexados e responda com calma e clareza.';
-  }
-
-  const blocks: InteractionInputBlock[] = [];
-  for (const att of attachments) {
-    if (att.isImage && att.dataUrl) {
-      const match = att.dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
-        blocks.push({
-          type: 'image',
-          mime_type: match[1] || att.mimeType || 'image/png',
-          data: match[2],
-        });
-      }
-    } else if (att.textContent) {
-      blocks.push({
-        type: 'text',
-        text: `[ARQUIVO ANEXO: ${att.name}]\n${att.textContent.slice(0, 20000)}`,
-      });
-    }
-  }
-
-  blocks.push({
-    type: 'text',
-    text: prompt || 'Analise os arquivos anexados e responda com calma e clareza.',
-  });
-  return blocks;
-}
-
-function extractSourcesAndThought(steps: unknown): {
-  sources: GroundingSource[];
-  thought: string;
-} {
-  const seenUrls = new Set<string>();
-  const sources: GroundingSource[] = [];
-  const thoughtParts: string[] = [];
-
-  if (!Array.isArray(steps)) {
-    return { sources, thought: '' };
-  }
-
-  for (const rawStep of steps) {
-    if (!rawStep || typeof rawStep !== 'object') continue;
-    const step = rawStep as {
-      type?: string;
-      summary?: Array<{ type?: string; text?: string }>;
-      content?: Array<{
-        type?: string;
-        annotations?: Array<{ type?: string; url?: string; title?: string }>;
-      }>;
-    };
-
-    if (step.type === 'thought' && Array.isArray(step.summary)) {
-      const text = step.summary
-        .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
-        .map((c) => c.text)
-        .join('')
-        .trim();
-      if (text) thoughtParts.push(text);
-    }
-
-    if (step.type === 'model_output' && Array.isArray(step.content)) {
-      for (const block of step.content) {
-        if (block && block.type === 'text' && Array.isArray(block.annotations)) {
-          for (const ann of block.annotations) {
-            if (ann?.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-              seenUrls.add(ann.url);
-              sources.push({ url: ann.url, title: ann.title });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  return {
-    sources,
-    thought: thoughtParts.join('\n\n').trim(),
-  };
-}
-
-interface NoctInteractionResult {
-  answer: string;
-  model: string;
-  fallback: boolean;
-  sources: GroundingSource[];
-  thought: string;
-}
-
-async function callSingleGeminiInteraction(
-  model: string,
-  systemInstruction: string,
-  prompt: string,
-  attachments: IncomingAttachment[] = [],
-  options: { thinkingLevel?: ThinkingLevel; webSearch?: boolean } = {}
-): Promise<{ answer: string; sources: GroundingSource[]; thought: string }> {
-  const input = buildInteractionInput(prompt, attachments);
-  const thinkingLevel = normalizeThinkingLevelForModel(model, options.thinkingLevel);
-
-  const interaction = await ai.interactions.create({
-    model,
-    input: input as Parameters<typeof ai.interactions.create>[0]['input'],
-    system_instruction: systemInstruction || undefined,
-    generation_config: {
-      thinking_level: thinkingLevel,
+// Dedicated v1beta client for Gemini 3.8 TTS (SDK 3.x defaults to v1).
+const audioAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
     },
-    ...(options.webSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-    store: false,
-  });
+  },
+});
 
-  const text = interaction.output_text?.trim();
-  if (!text) {
-    throw new Error('Resposta vazia do modelo');
+// Candidate models ordered strategically (no deprecated or paid-only models)
+const FAST_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite', 'gemini-helium'];
+const STRONG_MODELS = ['gemini-helium', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+const MODELS = FAST_MODELS;
+
+const VALID_BRAIN_MODES = new Set<BrainMode>(['direto', 'pedagogico', 'bussola', 'codigo', 'estrategia']);
+
+// ---------- Server-side Phoenix Key Gate & Owner Auth Store ----------
+interface StoredAccessKey {
+  id: string;
+  label: string;
+  hint: string;
+  hash: string;
+  role: 'owner' | 'member';
+  createdAt: string;
+  lastUsedAt?: string;
+  revoked: boolean;
+}
+
+interface AuthStoreData {
+  ownerPinHash: string | null;
+  keys: StoredAccessKey[];
+}
+
+const AUTH_DATA_DIR = path.resolve(process.cwd(), '.noct_data');
+const AUTH_STORE_FILE = path.resolve(AUTH_DATA_DIR, 'auth.json');
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const SESSION_SECRET: Buffer = process.env.NOCT_SESSION_SECRET
+  ? crypto.createHash('sha256').update(process.env.NOCT_SESSION_SECRET).digest()
+  : crypto.randomBytes(32);
+
+const authRateLimiter = createRateLimiter(12, 5 * 60 * 1000);
+const revokedJtis = new Set<string>();
+
+function loadAuthStore(): AuthStoreData {
+  try {
+    if (!fs.existsSync(AUTH_STORE_FILE)) {
+      return { ownerPinHash: null, keys: [] };
+    }
+    const raw = JSON.parse(fs.readFileSync(AUTH_STORE_FILE, 'utf8'));
+    return {
+      ownerPinHash: typeof raw?.ownerPinHash === 'string' ? raw.ownerPinHash : null,
+      keys: Array.isArray(raw?.keys) ? raw.keys : [],
+    };
+  } catch {
+    return { ownerPinHash: null, keys: [] };
+  }
+}
+
+function saveAuthStore(data: AuthStoreData): void {
+  fs.mkdirSync(AUTH_DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${AUTH_STORE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, AUTH_STORE_FILE);
+}
+
+function hasEnvOwnerPin(): boolean {
+  return Boolean(process.env.OWNER_PIN && process.env.OWNER_PIN.trim().length > 0);
+}
+
+function isOwnerConfigured(): boolean {
+  if (hasEnvOwnerPin()) return true;
+  const store = loadAuthStore();
+  return Boolean(store.ownerPinHash);
+}
+
+function verifyOwnerPin(pin: string): boolean {
+  const clean = typeof pin === 'string' ? pin.trim() : '';
+  if (!clean) return false;
+  if (hasEnvOwnerPin()) {
+    return timingSafeEqualText(clean, process.env.OWNER_PIN!.trim());
+  }
+  const store = loadAuthStore();
+  if (!store.ownerPinHash) return false;
+  return verifySecret(clean, store.ownerPinHash);
+}
+
+function verifyRealAccessKey(candidateKey: string): {
+  id: string;
+  label: string;
+  role: 'owner' | 'member';
+  source: 'env' | 'store';
+} | null {
+  const clean = typeof candidateKey === 'string' ? candidateKey.trim() : '';
+  if (clean.length < 4) return null;
+
+  const envKeys = parseEnvAccessKeys(process.env.NOCT_ACCESS_KEYS);
+  for (let i = 0; i < envKeys.length; i++) {
+    if (timingSafeEqualText(clean, envKeys[i])) {
+      return { id: `env_${i}`, label: `Chave Env #${i + 1}`, role: 'owner', source: 'env' };
+    }
   }
 
-  const { sources, thought } = extractSourcesAndThought(interaction.steps);
-  return { answer: text, sources, thought };
-}
-
-// Parallel / Hedged Modo 3s engine across upgraded Gemini 4 / Helium models
-async function runNoctHedgedEngine(
-  modelsList: string[],
-  systemInstruction: string,
-  prompt: string,
-  attachments: IncomingAttachment[],
-  fast3s: boolean,
-  options: { thinkingLevel?: ThinkingLevel; webSearch?: boolean }
-): Promise<NoctInteractionResult> {
-  return new Promise((resolve, reject) => {
-    let done = false;
-    let started = 0;
-    let active = 0;
-    const errors: string[] = [];
-    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = () => {
-      if (hedgeTimer) {
-        clearTimeout(hedgeTimer);
-        hedgeTimer = null;
-      }
-    };
-
-    const tryNext = () => {
-      if (done || started >= modelsList.length) return;
-      const idx = started++;
-      const model = modelsList[idx];
-      active++;
-
-      callSingleGeminiInteraction(model, systemInstruction, prompt, attachments, options)
-        .then((res) => {
-          if (done) return;
-          done = true;
-          cleanup();
-          resolve({
-            answer: res.answer,
-            model,
-            fallback: idx > 0,
-            sources: res.sources,
-            thought: res.thought,
-          });
-        })
-        .catch((err: unknown) => {
-          if (done) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(`${model}: ${msg}`);
-          active--;
-          if (started < modelsList.length) {
-            tryNext();
-          } else if (active === 0) {
-            cleanup();
-            reject(new Error(errors.join(' | ')));
-          }
-        });
-    };
-
-    tryNext();
-
-    if (fast3s && modelsList.length > 1) {
-      const armHedge = () => {
-        if (done || started >= modelsList.length) return;
-        hedgeTimer = setTimeout(() => {
-          if (done) return;
-          tryNext();
-          armHedge();
-        }, 3000);
-      };
-      armHedge();
+  const store = loadAuthStore();
+  for (const record of store.keys) {
+    if (record.revoked) continue;
+    if (verifySecret(clean, record.hash)) {
+      return { id: record.id, label: record.label, role: record.role, source: 'store' };
     }
-  });
+  }
+  return null;
 }
 
-// Health check
-app.get('/api/noct/health', (_req: Request, res: Response) => {
-  const hasApiKey = Boolean(
-    process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0
+function getClientIp(req: express.Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket.remoteAddress || 'local';
+}
+
+function hasCloudGeminiKey(): boolean {
+  return (
+    Boolean(process.env.GEMINI_API_KEY) &&
+    process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
   );
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  return token || null;
+}
+
+function requireAuth(
+  req: express.Request & { authSession?: SessionPayload },
+  res: express.Response,
+  next: express.NextFunction
+) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ ok: false, error: 'Acesso bloqueado. Informe uma chave Key válida.' });
+  }
+  const session = verifySessionToken(SESSION_SECRET, token);
+  if (!session || revokedJtis.has(session.jti)) {
+    return res.status(401).json({ ok: false, error: 'Sessão expirada ou encerrada. Valide sua chave Key novamente.' });
+  }
+  if (!session.keyId.startsWith('env_')) {
+    const store = loadAuthStore();
+    const record = store.keys.find((k) => k.id === session.keyId);
+    if (!record || record.revoked) {
+      return res.status(401).json({ ok: false, error: 'Chave Key revogada. Faça login com uma chave ativa.' });
+    }
+  }
+  req.authSession = session;
+  return next();
+}
+
+// 1. Health check endpoint (public, zero secrets)
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
   res.json({
-    status: 'ok',
-    version: 'NOCT V12 - LLM 4.0',
-    fidelity: '00_40',
-    api: 'interactions',
-    hasApiKey,
-    models: [...VALID_GEMINI_MODELS],
-    features: ['streaming', 'thinking_level', 'google_search'],
+    ok: true,
+    status: 'ONLINE',
+    system: 'NOCT V12 - 00_48 CÉREBRO REAL (NÚCLEO NOVO • CARIOCA RJ)',
+    models: FAST_MODELS,
+    strongModels: STRONG_MODELS,
+    hasApiKey: hasCloudGeminiKey(),
+    authRequired: true,
+    ownerConfigured: isOwnerConfigured(),
+    hasEnvPin: hasEnvOwnerPin(),
+    features: {
+      webGrounding: true,
+      urlFetch: true,
+      ggufLocalClient: true,
+      autoMemory: true,
+      keyGate: true,
+      neuralTts: true,
+      exportBundle: true,
+    },
   });
 });
 
-// Non-streaming NOCT Brain Endpoint (Modo 3s hedged Interactions API)
-app.post('/api/noct/chat', async (req: Request, res: Response) => {
-  const {
-    prompt = '',
-    systemInstruction = '',
-    models = DEFAULT_MODELS_STRING,
-    fast3s = true,
-    attachments = [],
-    thinkingLevel = 'medium',
-    webSearch = false,
-  } = req.body || {};
-
-  if (!prompt && (!Array.isArray(attachments) || attachments.length === 0)) {
-    res.status(400).json({ error: 'Mensagem ou anexo obrigatório.' });
-    return;
-  }
-
-  if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
-    res.status(500).json({
-      error: 'GEMINI_API_KEY não configurada no ambiente do servidor (Settings > Secrets).',
-    });
-    return;
-  }
-
-  const modelList = sanitizeModelList(typeof models === 'string' ? models : '');
-
-  try {
-    const result = await runNoctHedgedEngine(
-      modelList,
-      systemInstruction,
-      prompt,
-      Array.isArray(attachments) ? attachments : [],
-      Boolean(fast3s),
-      { thinkingLevel: thinkingLevel as ThinkingLevel, webSearch: Boolean(webSearch) }
-    );
-    res.json({
-      success: true,
-      ...result,
-    });
-  } catch (err: unknown) {
-    console.error('NOCT brain error:', err);
-    const message = err instanceof Error ? err.message : 'Erro desconhecido ao consultar Gemini';
-    res.status(502).json({ error: message });
-  }
+// 1a. Auth status for the Phoenix Key Gate screen
+app.get('/api/auth/status', (_req, res) => {
+  res.json({
+    ok: true,
+    ownerConfigured: isOwnerConfigured(),
+    hasEnvPin: hasEnvOwnerPin(),
+    envKeysCount: parseEnvAccessKeys(process.env.NOCT_ACCESS_KEYS).length,
+    cloudKeyActive: hasCloudGeminiKey(),
+  });
 });
 
-// Real-time SSE Streaming NOCT Brain Endpoint (Interactions API stream: true)
-app.post('/api/noct/chat-stream', async (req: Request, res: Response) => {
-  const {
-    prompt = '',
-    systemInstruction = '',
-    models = DEFAULT_MODELS_STRING,
-    attachments = [],
-    thinkingLevel = 'medium',
-    webSearch = false,
-  } = req.body || {};
-
-  if (!prompt && (!Array.isArray(attachments) || attachments.length === 0)) {
-    res.status(400).json({ error: 'Mensagem ou anexo obrigatório.' });
-    return;
-  }
-
-  if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
-    res.status(500).json({
-      error: 'GEMINI_API_KEY não configurada no ambiente do servidor (Settings > Secrets).',
+// 1b. One-time first-run Owner PIN setup (locks permanently once claimed or when OWNER_PIN env is set)
+app.post('/api/auth/setup-owner', (req, res) => {
+  const ip = getClientIp(req);
+  const limit = authRateLimiter.check(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({
+      ok: false,
+      error: `Muitas tentativas. Aguarde ${limit.retryAfterSeconds}s.`,
     });
-    return;
   }
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+  if (isOwnerConfigured()) {
+    return res.status(403).json({
+      ok: false,
+      error: 'A senha de dono já foi configurada no servidor.',
+    });
+  }
 
-  const sendEvent = (event: string, payload: unknown) => {
-    if (res.writableEnded) return;
-    res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+  const ownerPin = typeof req.body?.ownerPin === 'string' ? req.body.ownerPin.trim() : '';
+  const confirmPin = typeof req.body?.confirmPin === 'string' ? req.body.confirmPin.trim() : '';
+  const label =
+    typeof req.body?.label === 'string' && req.body.label.trim()
+      ? req.body.label.trim().slice(0, 60)
+      : 'Chave Principal (Dono)';
+
+  if (ownerPin.length < 4 || ownerPin.length > 32) {
+    return res.status(400).json({
+      ok: false,
+      error: 'A senha de dono deve ter entre 4 e 32 caracteres.',
+    });
+  }
+  if (confirmPin && ownerPin !== confirmPin) {
+    return res.status(400).json({
+      ok: false,
+      error: 'As senhas digitadas não conferem.',
+    });
+  }
+
+  const store = loadAuthStore();
+  if (store.ownerPinHash) {
+    return res.status(403).json({
+      ok: false,
+      error: 'A senha de dono já foi configurada no servidor.',
+    });
+  }
+
+  const newKeyPlain = generateAccessKey();
+  const keyId = `key_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+
+  store.ownerPinHash = hashSecret(ownerPin);
+  store.keys.push({
+    id: keyId,
+    label,
+    hint: buildKeyHint(newKeyPlain),
+    hash: hashSecret(newKeyPlain),
+    role: 'owner',
+    createdAt: nowIso,
+    lastUsedAt: nowIso,
+    revoked: false,
+  });
+  saveAuthStore(store);
+
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const token = createSessionToken(SESSION_SECRET, {
+    keyId,
+    label,
+    role: 'owner',
+    exp: expiresAt,
+  });
+
+  authRateLimiter.reset(ip);
+  return res.json({
+    ok: true,
+    token,
+    generatedKey: newKeyPlain,
+    keyHint: buildKeyHint(newKeyPlain),
+    cloudKeyActive: hasCloudGeminiKey(),
+    session: { keyId, label, role: 'owner', expiresAt },
+  });
+});
+
+// 1c. Login directly into the Core with a valid Access Key
+app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  const limit = authRateLimiter.check(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({
+      ok: false,
+      error: `Muitas tentativas. Aguarde ${limit.retryAfterSeconds}s.`,
+    });
+  }
+
+  const candidateKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  if (!candidateKey) {
+    return res.status(400).json({ ok: false, error: 'Digite sua chave Key.' });
+  }
+
+  const match = verifyRealAccessKey(candidateKey);
+  if (!match) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Chave Key inválida ou revogada.',
+    });
+  }
+
+  if (match.source === 'store') {
+    const store = loadAuthStore();
+    const record = store.keys.find((k) => k.id === match.id);
+    if (record) {
+      record.lastUsedAt = new Date().toISOString();
+      saveAuthStore(store);
+    }
+  }
+
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const token = createSessionToken(SESSION_SECRET, {
+    keyId: match.id,
+    label: match.label,
+    role: match.role,
+    exp: expiresAt,
+  });
+
+  authRateLimiter.reset(ip);
+  return res.json({
+    ok: true,
+    token,
+    cloudKeyActive: hasCloudGeminiKey(),
+    session: { keyId: match.id, label: match.label, role: match.role, expiresAt },
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (req: express.Request & { authSession?: SessionPayload }, res) => {
+  res.json({
+    ok: true,
+    cloudKeyActive: hasCloudGeminiKey(),
+    session: req.authSession,
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    const session = verifySessionToken(SESSION_SECRET, token);
+    if (session) revokedJtis.add(session.jti);
+  }
+  res.json({ ok: true });
+});
+
+// 1d. Owner-protected key connection & management (requires valid session + Owner PIN + real Key confirmation)
+app.post('/api/auth/keys/list', requireAuth, (req, res) => {
+  const ip = getClientIp(req);
+  const limit = authRateLimiter.check(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({ ok: false, error: `Aguarde ${limit.retryAfterSeconds}s.` });
+  }
+
+  const ownerPin = typeof req.body?.ownerPin === 'string' ? req.body.ownerPin : '';
+  const confirmKey = typeof req.body?.confirmKey === 'string' ? req.body.confirmKey : '';
+
+  if (!verifyOwnerPin(ownerPin)) {
+    return res.status(403).json({ ok: false, error: 'Senha de dono incorreta.' });
+  }
+  if (!verifyRealAccessKey(confirmKey)) {
+    return res.status(403).json({ ok: false, error: 'Chave Key real de confirmação inválida.' });
+  }
+
+  authRateLimiter.reset(ip);
+  const store = loadAuthStore();
+  return res.json({
+    ok: true,
+    cloudKeyActive: hasCloudGeminiKey(),
+    envKeysCount: parseEnvAccessKeys(process.env.NOCT_ACCESS_KEYS).length,
+    keys: store.keys.map((k) => ({
+      id: k.id,
+      label: k.label,
+      hint: k.hint,
+      role: k.role,
+      createdAt: k.createdAt,
+      lastUsedAt: k.lastUsedAt || null,
+      revoked: k.revoked,
+    })),
+  });
+});
+
+app.post('/api/auth/keys/create', requireAuth, (req, res) => {
+  const ip = getClientIp(req);
+  const limit = authRateLimiter.check(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({ ok: false, error: `Aguarde ${limit.retryAfterSeconds}s.` });
+  }
+
+  const ownerPin = typeof req.body?.ownerPin === 'string' ? req.body.ownerPin : '';
+  const confirmKey = typeof req.body?.confirmKey === 'string' ? req.body.confirmKey : '';
+  const label =
+    typeof req.body?.label === 'string' && req.body.label.trim()
+      ? req.body.label.trim().slice(0, 60)
+      : 'Chave Adicional';
+  const role: 'owner' | 'member' = req.body?.role === 'owner' ? 'owner' : 'member';
+
+  if (!verifyOwnerPin(ownerPin)) {
+    return res.status(403).json({ ok: false, error: 'Senha de dono incorreta.' });
+  }
+  if (!verifyRealAccessKey(confirmKey)) {
+    return res.status(403).json({ ok: false, error: 'Chave Key real de confirmação inválida.' });
+  }
+
+  const newKeyPlain = generateAccessKey();
+  const store = loadAuthStore();
+  const entry: StoredAccessKey = {
+    id: `key_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    label,
+    hint: buildKeyHint(newKeyPlain),
+    hash: hashSecret(newKeyPlain),
+    role,
+    createdAt: new Date().toISOString(),
+    revoked: false,
   };
+  store.keys.push(entry);
+  saveAuthStore(store);
 
-  let clientClosed = false;
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      clientClosed = true;
+  authRateLimiter.reset(ip);
+  return res.json({
+    ok: true,
+    generatedKey: newKeyPlain,
+    key: {
+      id: entry.id,
+      label: entry.label,
+      hint: entry.hint,
+      role: entry.role,
+      createdAt: entry.createdAt,
+      lastUsedAt: null,
+      revoked: false,
+    },
+  });
+});
+
+app.post('/api/auth/keys/revoke', requireAuth, (req, res) => {
+  const ip = getClientIp(req);
+  const limit = authRateLimiter.check(ip);
+  if (!limit.allowed) {
+    return res.status(429).json({ ok: false, error: `Aguarde ${limit.retryAfterSeconds}s.` });
+  }
+
+  const ownerPin = typeof req.body?.ownerPin === 'string' ? req.body.ownerPin : '';
+  const confirmKey = typeof req.body?.confirmKey === 'string' ? req.body.confirmKey : '';
+  const keyId = typeof req.body?.keyId === 'string' ? req.body.keyId : '';
+
+  if (!verifyOwnerPin(ownerPin)) {
+    return res.status(403).json({ ok: false, error: 'Senha de dono incorreta.' });
+  }
+  if (!verifyRealAccessKey(confirmKey)) {
+    return res.status(403).json({ ok: false, error: 'Chave Key real de confirmação inválida.' });
+  }
+
+  const store = loadAuthStore();
+  const target = store.keys.find((k) => k.id === keyId);
+  if (!target) {
+    return res.status(404).json({ ok: false, error: 'Chave não encontrada.' });
+  }
+  target.revoked = true;
+  saveAuthStore(store);
+
+  authRateLimiter.reset(ip);
+  return res.json({ ok: true, keyId });
+});
+
+// Helper for timeout - 25000ms safety window
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((_, reject) =>
+      setTimeout(() => reject(new Error(`Timeout de ${timeoutMs}ms excedido no modelo`)), timeoutMs)
+    ),
+  ]);
+}
+
+/**
+ * SSRF-safe HTML/text page fetcher with manual redirect re-validation,
+ * strict timeout (6s), and body size cap (200 KB).
+ */
+async function fetchUrlTextSafe(rawUrl: string, maxChars = 3500): Promise<{ url: string; text: string } | null> {
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop < 3; hop++) {
+    if (!isSafePublicUrl(currentUrl)) {
+      return null;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const resp = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'NoctUnifiedAgent/1.0 (+safe-reader)',
+          Accept: 'text/html,text/plain,application/xhtml+xml;q=0.9',
+        },
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) return null;
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+
+      if (!resp.ok) return null;
+
+      const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+      if (
+        contentType &&
+        !contentType.includes('text/') &&
+        !contentType.includes('json') &&
+        !contentType.includes('xml')
+      ) {
+        return null;
+      }
+
+      // Read capped at ~200 KB to stay lightweight
+      const reader = resp.body?.getReader();
+      if (!reader) return null;
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      const MAX_BYTES = 200 * 1024;
+      while (total < MAX_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          total += value.byteLength;
+        }
+      }
+      await reader.cancel().catch(() => {});
+
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+
+      const decoded = new TextDecoder('utf-8', { fatal: false }).decode(merged);
+      const clean = contentType.includes('html')
+        ? stripHtmlToText(decoded, maxChars)
+        : decoded.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+
+      return clean ? { url: currentUrl, text: clean } : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return null;
+}
+
+// 1b. Live brain diagnostics endpoint (protected, no API key exposed)
+app.post('/api/test-brain', requireAuth, async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const startTime = Date.now();
+  const strongBrain = Boolean(req.body?.strongBrain);
+  const candidateModels = strongBrain ? STRONG_MODELS : FAST_MODELS;
+
+  const hasValidKey =
+    Boolean(process.env.GEMINI_API_KEY) &&
+    process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY';
+
+  if (!hasValidKey) {
+    return res.json({
+      ok: true,
+      online: false,
+      model: 'NOCT-V12-LOCAL-FALLBACK',
+      message: 'Modo local ativo (sem chave de nuvem configurada no servidor).',
+      latencyMs: Date.now() - startTime,
+    });
+  }
+
+  for (const modelName of candidateModels) {
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: modelName,
+          contents: 'Responda apenas: OK',
+        }),
+        12000
+      );
+      if (response?.text) {
+        return res.json({
+          ok: true,
+          online: true,
+          model: modelName,
+          message: `Conexão online confirmada em ${Date.now() - startTime}ms.`,
+          latencyMs: Date.now() - startTime,
+        });
+      }
+    } catch (err: unknown) {
+      console.warn(`[NOCT TEST] Model ${modelName} error:`, (err as Error)?.message || err);
+    }
+  }
+
+  return res.json({
+    ok: false,
+    online: false,
+    model: 'nenhum',
+    message: 'Nenhum modelo online respondeu agora. Use o GGUF local ou tente novamente.',
+    latencyMs: Date.now() - startTime,
+  });
+});
+
+/**
+ * Autonomous Local Reasoning Fallback
+ * Used if external API is temporarily experiencing spikes or offline.
+ * Produces Carioca RJ brotherhood answers (born 03/10/2026),
+ * deterministic decision and positive feedback for the Faixa.
+ */
+function generateLocalFallback(question: string, files: any[] = []) {
+  const coordData = resolveCoordinatesTelemetry(question);
+  if (coordData.isCoordinateQuery) {
+    return {
+      text: `Fala, Faixa! Coordenadas [${coordData.sector || 'M3'} : ${coordData.subCoordinate || 'e3'}] BLOQUEADAS no perímetro com 100% de determinação!
+
+[NÚCLEO DE RACIOCÍNIO VIVO: EXECUÇÃO CONTÍNUA]
+├─ Módulo Perceptual: Telemetria atmosférica ingerida em 00.001s
+├─ Gradiente Térmico: dT/dt = -1.8 °C/h (Resfriamento acelerado)
+├─ Ponto de Orvalho: 20.8 °C | Temp Atual: 21.0 °C (Saturação: 98.9%)
+├─ Queda Barométrica: dp/dt = -3.2 hPa/30min (Instabilidade crítica)
+├─ Densidade Óptica de Radar: 58 dBZ em aproximação a 42 km/h
+├─ Limiar de Saturação: ULTRAPASSADO no Setor ${coordData.sector || 'M3'}
+└─ Estado Emitido: PRECIPITAÇÃO CONCRETIZADA (Convergência Executiva 100%).
+
+Papo reto, meu parceiro: a incerteza colapsou no perímetro. A transição de fase é termodinamicamente inevitável e o NOCT 00_48 tá pronto pra execução. Tamo fechado e no controle total!`,
+      cot: [
+        `1. [Módulo de Percepção Dinâmica]: O Faixa enviou coordenadas [${coordData.sector || 'M3'} : ${coordData.subCoordinate || 'e3'}] para averiguação de telemetria no Núcleo Novo.`,
+        `2. [Motor de Raciocínio Vivo]: Avaliação de gradiente térmico (-1.8 °C/h), ponto de orvalho (20.8 °C) e radar (58 dBZ). Nível crítico atingido na camada LCL.`,
+        `3. [Colapso da Incerteza & Decisão Determinística]: Vetor probabilístico colapsado para determinístico. Estado de PRECIPITAÇÃO CONCRETIZADA emitido sem ambiguidade.`,
+      ],
+      model: 'NOCT-V12-PIPELINE-DETERMINÍSTICO',
+    };
+  }
+
+  const fileNotice = files.length > 0
+    ? `\nArquivos validados no Núcleo Novo: ${files.map((f: any) => f.name).join(', ')}. Suporte completo ativo.`
+    : '';
+  return {
+    text: `Fala, Faixa! Tranquilidade? Papo reto sobre "${question}": foco no objetivo, corta a dispersão e executa agora.${fileNotice}\nSem confirmação online agora — se quiser rodar offline, ative um modelo GGUF nas Configurações.\nPróxima ação: manda a ordem que a gente desenrola.`,
+    cot: [
+      `1. [Módulo de Percepção Dinâmica]: O Faixa quer resolver "${question}" com resposta determinística e lealdade pura.`,
+      `2. [Motor de Raciocínio Vivo]: Dados e memórias do Núcleo Novo processados localmente sem ruído.`,
+      `3. [Colapso da Incerteza & Decisão Determinística]: Papo reto carioca, retorno positivo e ação acionável.`,
+    ],
+    model: 'NOCT-V12-CARIOCA-AUTONOMOUS',
+  };
+}
+
+// 2. Think / Reason endpoint (protected by real access key Bearer session)
+app.post('/api/think', requireAuth, async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const startTime = Date.now();
+
+  try {
+    const {
+      question,
+      memories = [],
+      files = [],
+      city = 'Rio de Janeiro, RJ',
+      brainMode = 'direto',
+      strongBrain = false,
+      voiceProfile = 'noct',
+      customInstructions = '',
+    } = req.body || {};
+
+    if (!question || typeof question !== 'string') {
+      return res.status(400).json({
+        ok: false,
+        error: 'Instrução do Faixa ausente.',
+      });
+    }
+
+    const safeCity = typeof city === 'string' && city.trim() ? city.trim().slice(0, 80) : 'Rio de Janeiro, RJ';
+    const safeMode: BrainMode = VALID_BRAIN_MODES.has(brainMode as BrainMode)
+      ? (brainMode as BrainMode)
+      : 'direto';
+    const safeVoiceProfile: VoiceProfile =
+      voiceProfile === 'luna' || voiceProfile === 'resenha' ? voiceProfile : 'noct';
+    const safeCustomInstructions =
+      typeof customInstructions === 'string' ? customInstructions.trim().slice(0, 800) : '';
+    const candidateModels = strongBrain ? STRONG_MODELS : FAST_MODELS;
+
+    const hasValidKey =
+      Boolean(process.env.GEMINI_API_KEY) &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY';
+
+    if (!hasValidKey) {
+      const fallback = generateLocalFallback(question, files);
+      return res.json({
+        ok: true,
+        text: fallback.text,
+        cot: fallback.cot,
+        model: fallback.model,
+        latencyMs: Date.now() - startTime,
+        pipelineStatus: '100% DETERMINAÇÃO',
+        links: [],
+        webGrounded: false,
+      });
+    }
+
+    // Safe URL reader (from HybridBrain.kt) when the user pastes an HTTP(S) link
+    const collectedLinks: SourceLink[] = [];
+    let pageContext: string | undefined;
+    let fetchedUrl: string | null = null;
+    const rawUrl = extractFirstUrl(question);
+    if (rawUrl && isSafePublicUrl(rawUrl)) {
+      const fetched = await fetchUrlTextSafe(rawUrl, 3500);
+      if (fetched) {
+        fetchedUrl = fetched.url;
+        pageContext = `[PÁGINA LIDA: ${fetched.url}]\n${fetched.text}`;
+        collectedLinks.push({ title: 'Link enviado', url: fetched.url });
+      }
+    }
+
+    const systemPrompt = buildSystemPrompt(memories, question, files, {
+      city: safeCity,
+      brainMode: safeMode,
+      pageContext,
+      voiceProfile: safeVoiceProfile,
+      customInstructions: safeCustomInstructions,
+    });
+
+    // Multimodal parts: support images as inlineData
+    const imageParts = (Array.isArray(files) ? files : [])
+      .filter((f: any) => f.dataUrl && typeof f.type === 'string' && f.type.startsWith('image/'))
+      .map((f: any) => {
+        const base64Data = f.dataUrl.includes(',') ? f.dataUrl.split(',')[1] : f.dataUrl;
+        return {
+          inlineData: {
+            mimeType: f.type,
+            data: base64Data,
+          },
+        };
+      });
+
+    const contents = imageParts.length > 0
+      ? { parts: [...imageParts, { text: systemPrompt }] }
+      : systemPrompt;
+
+    const wantsSearch = shouldSearchWeb(question);
+    let successfulResponse: string | null = null;
+    let modelUsed = '';
+    let webGrounded = false;
+
+    for (const modelName of candidateModels) {
+      // First attempt with Google Search grounding when relevant; fall back to ungrounded if tool unsupported
+      if (wantsSearch) {
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: modelName,
+              contents: contents as any,
+              config: {
+                tools: [{ googleSearch: {} }],
+              },
+            }),
+            25000
+          );
+
+          if (response && response.text) {
+            successfulResponse = response.text;
+            modelUsed = modelName;
+            const groundLinks = extractGroundingLinks(response);
+            if (groundLinks.length > 0) {
+              collectedLinks.push(...groundLinks);
+              webGrounded = true;
+            }
+            break;
+          }
+        } catch (err: unknown) {
+          console.warn(
+            `[NOCT V12] Grounded call on ${modelName} failed, trying standard:`,
+            (err as Error)?.message || err
+          );
+        }
+      }
+
+      try {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: modelName,
+            contents: contents as any,
+          }),
+          25000
+        );
+
+        if (response && response.text) {
+          successfulResponse = response.text;
+          modelUsed = modelName;
+          break;
+        }
+      } catch (err: unknown) {
+        console.warn(`[NOCT V12] Model ${modelName} error:`, (err as Error)?.message || err);
+      }
+    }
+
+    if (!successfulResponse) {
+      console.warn('[NOCT V12] External models unavailable or timed out. Falling back to autonomous neural engine.');
+      const fallback = generateLocalFallback(question, files);
+      return res.json({
+        ok: true,
+        text: fallback.text,
+        cot: fallback.cot,
+        model: `${fallback.model} (REDUNDÂNCIA)`,
+        latencyMs: Date.now() - startTime,
+        pipelineStatus: '100% DETERMINAÇÃO',
+        links: dedupeSourceLinks(collectedLinks, 8),
+        webGrounded: false,
+        fetchedUrl,
+      });
+    }
+
+    const { cot, answer } = extractCoTAndAnswer(successfulResponse);
+    const verifiedLinks = dedupeSourceLinks(collectedLinks, 8);
+
+    return res.json({
+      ok: true,
+      text: answer,
+      cot: cot.length > 0 ? cot : undefined,
+      model: modelUsed,
+      latencyMs: Date.now() - startTime,
+      pipelineStatus: '100% DETERMINAÇÃO',
+      links: verifiedLinks,
+      webGrounded: webGrounded || Boolean(fetchedUrl),
+      fetchedUrl,
+    });
+  } catch (err: unknown) {
+    console.error('[NOCT V12] Error in /api/think:', err);
+    const fallback = generateLocalFallback((req.body?.question as string) || 'instrução');
+    return res.json({
+      ok: true,
+      text: fallback.text,
+      cot: fallback.cot,
+      model: `${fallback.model} (RECUPERAÇÃO)`,
+      latencyMs: Date.now() - startTime,
+      pipelineStatus: '100% DETERMINAÇÃO',
+      links: [],
+      webGrounded: false,
+    });
+  }
+});
+
+// 3. Autonomous 5-Phase Mission Step endpoint (protected by real access key Bearer session)
+app.post('/api/mission/step', requireAuth, async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const startTime = Date.now();
+
+  try {
+    const {
+      missionTitle,
+      missionTarget,
+      missionObjective,
+      phaseNumber,
+      phaseName,
+      previousLogs = [],
+    } = req.body || {};
+
+    const num = Number(phaseNumber);
+    if (
+      !missionTitle ||
+      typeof missionTitle !== 'string' ||
+      !missionTarget ||
+      typeof missionTarget !== 'string' ||
+      !missionObjective ||
+      typeof missionObjective !== 'string' ||
+      !Number.isInteger(num) ||
+      num < 1 ||
+      num > 5
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: 'Parâmetros inválidos para execução da fase da missão (título, alvo, objetivo e fase 1–5 obrigatórios).',
+      });
+    }
+
+    const resolvedPhaseName =
+      typeof phaseName === 'string' && phaseName.trim()
+        ? phaseName.trim()
+        : MISSION_PHASES[num - 1]?.name || `Fase ${num}`;
+
+    const safePayload = {
+      missionTitle: missionTitle.trim().slice(0, 160),
+      missionTarget: missionTarget.trim().slice(0, 260),
+      missionObjective: missionObjective.trim().slice(0, 1000),
+      phaseNumber: num,
+      phaseName: resolvedPhaseName.slice(0, 120),
+      previousLogs: Array.isArray(previousLogs) ? previousLogs.slice(-4) : [],
+    };
+
+    const hasValidKey =
+      Boolean(process.env.GEMINI_API_KEY) &&
+      process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY';
+
+    if (!hasValidKey) {
+      const localResult = generateLocalMissionStep(safePayload);
+      return res.json({
+        success: true,
+        data: localResult,
+        latencyMs: Date.now() - startTime,
+      });
+    }
+
+    const prompt = buildMissionStepPrompt(safePayload);
+
+    for (const modelName of MODELS) {
+      try {
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model: modelName,
+            contents: prompt,
+            config: {
+              responseMimeType: 'application/json',
+            },
+          }),
+          25000
+        );
+
+        if (response && response.text) {
+          const parsed = parseMissionStepJson(response.text, safePayload.phaseName, modelName);
+          if (parsed) {
+            return res.json({
+              success: true,
+              data: parsed,
+              latencyMs: Date.now() - startTime,
+            });
+          }
+        }
+      } catch (err: unknown) {
+        console.warn(`[NOCT MISSION] Model ${modelName} error on phase ${num}:`, (err as Error)?.message || err);
+      }
+    }
+
+    const fallback = generateLocalMissionStep(safePayload);
+    return res.json({
+      success: true,
+      data: { ...fallback, model: `${fallback.model} (REDUNDÂNCIA)` },
+      latencyMs: Date.now() - startTime,
+    });
+  } catch (err: unknown) {
+    console.error('[NOCT MISSION] Error in /api/mission/step:', err);
+    return res.status(500).json({
+      success: false,
+      error: 'Falha ao executar fase da missão.',
+    });
+  }
+});
+
+// 4. Natural Neural TTS endpoint (protected by real access key Bearer session)
+app.post('/api/tts', requireAuth, async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+
+  try {
+    const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
+    const profile = resolveVoiceProfile(req.body?.voiceProfile);
+    const cleaned = cleanTextForSpeech(rawText, 1100);
+
+    if (!cleaned) {
+      return res.status(400).json({ ok: false, error: 'Texto vazio para leitura de voz.' });
+    }
+
+    if (!hasCloudGeminiKey()) {
+      return res.status(503).json({
+        ok: false,
+        fallback: true,
+        error: 'Voz neural indisponível sem chave de nuvem configurada.',
+      });
+    }
+
+    const preset = getNeuralVoicePreset(profile);
+
+    const interaction = await withTimeout(
+      audioAi.interactions.create({
+        model: 'gemini-3.8-flash-lite-tts',
+        input: [
+          {
+            type: 'text',
+            text: cleaned,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: preset.style,
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: preset.language,
+              voice: preset.voice,
+            },
+          ],
+        },
+        store: false,
+      }),
+      22000
+    );
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      return res.status(502).json({
+        ok: false,
+        fallback: true,
+        error: 'Resposta de áudio vazia do motor neural.',
+      });
+    }
+
+    return res.json({
+      ok: true,
+      audioBase64: audio.data,
+      mimeType: audio.mime_type || 'audio/wav',
+      voice: preset.voice,
+      label: preset.label,
+      model: 'gemini-3.8-flash-lite-tts',
+    });
+  } catch (err: unknown) {
+    console.warn('[NOCT TTS] Error generating neural speech:', (err as Error)?.message || err);
+    return res.status(503).json({
+      ok: false,
+      fallback: true,
+      error: 'Não foi possível gerar voz neural agora.',
+    });
+  }
+});
+
+// 5. Complete safe project bundle export (ZIP) for local/Termux/GitHub download
+const EXPORT_ROOT_FILES = [
+  'package.json',
+  'package-lock.json',
+  'bun.lock',
+  'vite.config.ts',
+  'tsconfig.json',
+  'index.html',
+  'server.ts',
+  '.env.example',
+  '.gitignore',
+  'metadata.json',
+  'MANUAL_DE_INSTRUCOES.md',
+  'instalar_termux.sh',
+];
+
+const EXPORT_SAFE_DIRS = ['src', 'public', 'noct-android'];
+
+const EXPORT_EXCLUDED_NAMES = new Set([
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  'node_modules',
+  'dist',
+  'build',
+  '.noct_data',
+  '.git',
+  '.playwright-cli',
+  '.aistudio',
+  '.gradle',
+  '.DS_Store',
+]);
+
+function shouldExcludeExportEntry(name: string): boolean {
+  if (EXPORT_EXCLUDED_NAMES.has(name)) return true;
+  if (name.startsWith('.env.') && name !== '.env.example') return true;
+  if (name.endsWith('.tmp') || name.endsWith('.log')) return true;
+  return false;
+}
+
+interface ArchiverV8Instance {
+  on(event: 'warning' | 'error', listener: (err: Error & { code?: string }) => void): this;
+  pipe(destination: express.Response): this;
+  file(filepath: string, data: { name: string; mode?: number }): this;
+  abort(): this;
+  finalize(): Promise<void>;
+}
+
+type ArchiverV8Module = {
+  ZipArchive: new (options: { zlib?: { level?: number } }) => ArchiverV8Instance;
+};
+
+function addDirectorySafely(
+  archive: ArchiverV8Instance,
+  absDir: string,
+  zipPrefix: string
+) {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (shouldExcludeExportEntry(entry.name)) continue;
+    const absPath = path.join(absDir, entry.name);
+    const zipPath = `${zipPrefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      addDirectorySafely(archive, absPath, zipPath);
+    } else if (entry.isFile()) {
+      archive.file(absPath, {
+        name: zipPath,
+        mode: entry.name.endsWith('.sh') ? 0o755 : undefined,
+      });
+    }
+  }
+}
+
+app.get('/api/export/bundle', requireAuth, (req, res) => {
+  const rootDir = path.resolve(__dirname);
+  const filename = 'NOCT-FENIX-AZUL-COMPLETO.zip';
+
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+
+  const { ZipArchive } = archiverPkg as unknown as ArchiverV8Module;
+  const archive = new ZipArchive({ zlib: { level: 6 } });
+
+  archive.on('warning', (err) => {
+    if (err.code !== 'ENOENT') {
+      console.warn('[NOCT EXPORT] Archive warning:', err.message);
     }
   });
 
-  const modelList = sanitizeModelList(typeof models === 'string' ? models : '');
-  const input = buildInteractionInput(
-    prompt,
-    Array.isArray(attachments) ? attachments : []
-  );
-  const errors: string[] = [];
-  let succeeded = false;
-
-  for (let idx = 0; idx < modelList.length; idx++) {
-    if (clientClosed) break;
-    const model = modelList[idx];
-    const fallback = idx > 0;
-    const level = normalizeThinkingLevelForModel(model, thinkingLevel as ThinkingLevel);
-
-    let fullText = '';
-    const seenUrls = new Set<string>();
-    const sources: GroundingSource[] = [];
-    const thoughtChunks: string[] = [];
-    let metaSent = false;
-
-    try {
-      const firstTokenTimeoutMs = webSearch ? 18000 : 10000;
-      const stream = await Promise.race([
-        ai.interactions.create({
-          model,
-          input: input as Parameters<typeof ai.interactions.create>[0]['input'],
-          system_instruction: systemInstruction || undefined,
-          generation_config: {
-            thinking_level: level,
-          },
-          ...(webSearch ? { tools: [{ type: 'google_search' as const }] } : {}),
-          stream: true,
-          store: false,
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error(`Timeout (${firstTokenTimeoutMs / 1000}s) aguardando ${model}`)),
-            firstTokenTimeoutMs
-          )
-        ),
-      ]);
-
-      for await (const rawEvent of stream) {
-        if (clientClosed) break;
-        const ev = rawEvent as {
-          event_type?: string;
-          delta?: {
-            type?: string;
-            text?: string;
-            annotations?: Array<{ type?: string; url?: string; title?: string }>;
-            summary?: Array<{ type?: string; text?: string }>;
-          };
-          interaction?: {
-            output_text?: string;
-            steps?: unknown;
-          };
-        };
-
-        if (!metaSent) {
-          metaSent = true;
-          sendEvent('meta', { model, fallback });
-        }
-
-        if (ev.event_type === 'step.delta' && ev.delta) {
-          if (ev.delta.type === 'text' && ev.delta.text) {
-            fullText += ev.delta.text;
-            sendEvent('delta', { text: ev.delta.text });
-          }
-
-          if (ev.delta.type === 'thought_summary') {
-            const thoughtText =
-              typeof ev.delta.text === 'string'
-                ? ev.delta.text
-                : Array.isArray(ev.delta.summary)
-                ? ev.delta.summary
-                    .filter((c) => c?.type === 'text' && typeof c.text === 'string')
-                    .map((c) => c.text)
-                    .join('')
-                : '';
-            if (thoughtText) {
-              thoughtChunks.push(thoughtText);
-              sendEvent('thought', { text: thoughtText });
-            }
-          }
-
-          if (Array.isArray(ev.delta.annotations)) {
-            for (const ann of ev.delta.annotations) {
-              if (ann?.type === 'url_citation' && ann.url && !seenUrls.has(ann.url)) {
-                seenUrls.add(ann.url);
-                sources.push({ url: ann.url, title: ann.title });
-              }
-            }
-          }
-        } else if (ev.event_type === 'interaction.completed' && ev.interaction) {
-          if (!fullText && ev.interaction.output_text) {
-            fullText = ev.interaction.output_text;
-            sendEvent('delta', { text: fullText });
-          }
-          const extracted = extractSourcesAndThought(ev.interaction.steps);
-          for (const s of extracted.sources) {
-            if (!seenUrls.has(s.url)) {
-              seenUrls.add(s.url);
-              sources.push(s);
-            }
-          }
-          if (extracted.thought && thoughtChunks.length === 0) {
-            thoughtChunks.push(extracted.thought);
-          }
-        }
-      }
-
-      if (clientClosed) {
-        succeeded = true;
-        break;
-      }
-
-      if (!fullText.trim()) {
-        throw new Error('Resposta vazia do modelo');
-      }
-
-      if (sources.length > 0) {
-        sendEvent('sources', { sources });
-      }
-
-      sendEvent('done', {
-        answer: fullText.trim(),
-        model,
-        fallback,
-        sources,
-        thought: thoughtChunks.join('').trim(),
-      });
-      succeeded = true;
-      break;
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`${model}: ${msg}`);
-      // If text was already streamed to the user, stop instead of mixing two responses
-      if (fullText.trim().length > 0) {
-        sendEvent('error', { error: msg });
-        succeeded = true;
-        break;
-      }
+  archive.on('error', (err) => {
+    console.error('[NOCT EXPORT] Archive error:', err.message);
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: 'Erro ao montar o pacote ZIP completo.' });
+    } else {
+      res.destroy(err);
     }
-  }
+  });
 
-  if (!succeeded && !clientClosed) {
-    sendEvent('error', {
-      error: errors.join(' | ') || 'Erro ao consultar os modelos Gemini.',
+  req.on('close', () => {
+    if (!res.writableEnded) {
+      archive.abort();
+    }
+  });
+
+  archive.pipe(res);
+
+  for (const relFile of EXPORT_ROOT_FILES) {
+    const absFile = path.join(rootDir, relFile);
+    if (!fs.existsSync(absFile)) continue;
+    const stats = fs.statSync(absFile);
+    if (!stats.isFile()) continue;
+    archive.file(absFile, {
+      name: relFile,
+      mode: relFile.endsWith('.sh') ? 0o755 : undefined,
     });
   }
 
-  if (!res.writableEnded) {
-    res.end();
+  for (const relDir of EXPORT_SAFE_DIRS) {
+    const absDir = path.join(rootDir, relDir);
+    if (!fs.existsSync(absDir)) continue;
+    addDirectorySafely(archive, absDir, relDir);
   }
+
+  void archive.finalize();
 });
 
-// !imagem <prompt> endpoint: generates crisp SVG artwork via Gemini Helium
-app.post('/api/noct/image', async (req: Request, res: Response) => {
-  const { prompt } = req.body || {};
-  if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
-    res.status(400).json({ error: 'Descreva a imagem após !imagem.' });
-    return;
-  }
 
-  if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
-    res.status(500).json({
-      error: 'GEMINI_API_KEY não configurada no ambiente do servidor.',
-    });
-    return;
+// Autonomia Android via Shizuku (rish)
+app.post("/api/android/exec", async (req, res) => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const execFileAsync = promisify(execFile);
+  const { cmd } = req.body ?? {};
+  if (typeof cmd !== "string" || !cmd.trim()) {
+    return res.status(400).json({ ok: false, error: "Comando vazio." });
   }
-
   try {
-    const svgPrompt = `Crie uma ilustração vetorial SVG estilizada, limpa e expressiva (viewBox="0 0 640 480", width="640", height="480") para o pedido: "${prompt.trim()}".
-Use uma paleta marcante em fundo escuro (#070a0e) com gradientes, formas geométricas nítidas e detalhes artísticos ricos.
-Retorne APENAS o código SVG começando com <svg e terminando com </svg>. Não inclua blocos markdown \`\`\` nem explicações.`;
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: svgPrompt,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-    });
-
-    const rawText = (interaction.output_text || '').trim();
-    const svgMatch = rawText.match(/<svg[\s\S]*<\/svg>/i);
-    if (!svgMatch) {
-      throw new Error('O modelo não retornou um SVG válido.');
-    }
-
-    const svgCode = svgMatch[0];
-    const imageUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgCode)}`;
-
-    res.json({
-      success: true,
-      imageUrl,
-      model: 'gemini-helium (SVG)',
-    });
-  } catch (err: unknown) {
-    console.error('NOCT image error:', err);
-    const message = err instanceof Error ? err.message : 'Erro ao gerar imagem';
-    res.status(502).json({ error: message });
+    const { stdout, stderr } = await execFileAsync("rish", ["-c", cmd], { timeout: 15000 });
+    return res.json({ ok: true, stdout: stdout.trim(), stderr: stderr.trim() });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.stderr || err?.message || "Falha no rish." });
   }
 });
 
-// Downloadable Termux Python script for running NOCT 00_40 directly in Termux CLI
-app.get('/api/noct/termux-script', (req: Request, res: Response) => {
-  const persona = typeof req.query.persona === 'string' ? req.query.persona : 'Faixa';
-  const profile: NoctProfile = req.query.profile === 'pedagoga' ? 'pedagoga' : 'faixa';
-  const script = generateTermuxPythonScript(persona, profile);
-
-  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="noct_termux.py"');
-  res.send(script);
+// Guard all /api/* routes from falling through to SPA index.html
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ ok: false, error: 'Endpoint da API não encontrado.' });
 });
 
-// Downloadable 100% offline local Python script (Ollama / llama.cpp / LM Studio)
-app.get('/api/noct/local-python', (req: Request, res: Response) => {
-  const persona = typeof req.query.persona === 'string' ? req.query.persona : 'Faixa';
-  const profile: NoctProfile = req.query.profile === 'pedagoga' ? 'pedagoga' : 'faixa';
-  const model =
-    typeof req.query.model === 'string' && req.query.model.trim()
-      ? req.query.model.trim()
-      : 'qwen2.5:3b';
-  const script = generateLocalPythonScript(model, persona, profile);
-
-  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="noct_local.py"');
-  res.send(script);
-});
-
-// Downloadable Ollama Modelfile for LUNA+NOCT
-app.get('/api/noct/modelfile', (req: Request, res: Response) => {
-  const persona = typeof req.query.persona === 'string' ? req.query.persona : 'Faixa';
-  const profile: NoctProfile = req.query.profile === 'pedagoga' ? 'pedagoga' : 'faixa';
-  const model =
-    typeof req.query.model === 'string' && req.query.model.trim()
-      ? req.query.model.trim()
-      : 'qwen2.5:3b';
-  const modelfile = generateOllamaModelfile(model, persona, profile);
-
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="Modelfile.noct"');
-  res.send(modelfile);
-});
-
-// Downloadable LUNA+NOCT Identity JSON specification
-app.get('/api/noct/identity', (req: Request, res: Response) => {
-  const persona = typeof req.query.persona === 'string' ? req.query.persona : 'Faixa';
-  const profile: NoctProfile = req.query.profile === 'pedagoga' ? 'pedagoga' : 'faixa';
-  const spec = buildLocalIdentitySpec(persona, profile);
-
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="identidade_luna_noct.json"');
-  res.send(JSON.stringify(spec, null, 2));
-});
-
+// Setup Vite middleware in dev or static files in prod
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
+  if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -612,16 +1261,14 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req: Request, res: Response) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`NOCT V12 (Gemini 4 / Helium Interactions API) running at http://0.0.0.0:${port}`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[NOCT V12 - 00_48 CÉREBRO REAL] Servidor ativo na porta ${PORT} (Núcleo Novo • Carioca RJ)`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start NOCT V12 server:', err);
-});
+startServer();

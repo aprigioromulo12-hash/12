@@ -6,3 +6,14 @@ coverage/
 *.log
 .env*
 !.env.example
+
+android/local.properties
+*.apk
+
+android-sdk/
+noct-android/
+server.ts.bak*
+
+android-sdk/
+noct-android/
+server.ts.bak*
