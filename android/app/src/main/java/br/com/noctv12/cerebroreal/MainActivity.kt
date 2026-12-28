@@ -31,7 +31,7 @@ class MainActivity : AppCompatActivity() {
 
     // URL HTTPS publicada (Gemini + busca web online no APK).
     // Para usar só empacotado offline / GGUF local: "file:///android_asset/www/index.html"
-    private val appStartUrl = "file:///android_asset/www/index.html"
+    private val appStartUrl = "http://127.0.0.1:3000"
 
     private val audioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
