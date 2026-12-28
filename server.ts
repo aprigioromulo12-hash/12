@@ -1227,24 +1227,6 @@ app.get('/api/export/bundle', requireAuth, (req, res) => {
   void archive.finalize();
 });
 
-
-// Autonomia Android via Shizuku (rish)
-app.post("/api/android/exec", async (req, res) => {
-  const { execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  const execFileAsync = promisify(execFile);
-  const { cmd } = req.body ?? {};
-  if (typeof cmd !== "string" || !cmd.trim()) {
-    return res.status(400).json({ ok: false, error: "Comando vazio." });
-  }
-  try {
-    const { stdout, stderr } = await execFileAsync("rish", ["-c", cmd], { timeout: 15000 });
-    return res.json({ ok: true, stdout: stdout.trim(), stderr: stderr.trim() });
-  } catch (err: any) {
-    return res.status(500).json({ ok: false, error: err?.stderr || err?.message || "Falha no rish." });
-  }
-});
-
 // Guard all /api/* routes from falling through to SPA index.html
 app.all('/api/*', (_req, res) => {
   res.status(404).json({ ok: false, error: 'Endpoint da API não encontrado.' });

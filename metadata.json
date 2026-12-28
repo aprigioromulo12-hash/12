@@ -1,8 +1,6 @@
 {
-  "name": "Nexus AI Studio - Gerador de Inteligência Artificial",
-  "description": "Estúdio completo para gerar inteligência artificial: geração de texto, raciocínio avançado, visão computacional, geração de código e engenharia de prompts alimentado pelo Gemini 3.8 Flash.",
+  "name": "NOCT V12 - 00_48 CÉREBRO REAL",
+  "description": "Terminal operacional autônomo com cérebro LUNA+NOCT 00_48, Chain-of-Thought e memória viva persistente.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
